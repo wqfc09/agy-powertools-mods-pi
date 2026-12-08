@@ -1,0 +1,7 @@
+{
+  "name": "agy-powertools-mods-pi",
+  "displayName": "Pi CLI for Powertools",
+  "version": "1.0.0",
+  "author": "wqfc09",
+  "description": "Bridge the upstream Pi Coding Agent CLI (--mode rpc) into Powertools Subagents and official MCP."
+}

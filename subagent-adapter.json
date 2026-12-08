@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "pi",
+  "displayName": "Pi CLI",
+  "runtime": "node",
+  "entry": "adapter.mjs",
+  "defaultModel": "default",
+  "description": {
+    "zh-CN": "将本机原版 Pi CLI（--mode rpc）接入 Powertools 子智能体面板与官方 MCP。",
+    "en": "Bridge local upstream Pi CLI (--mode rpc) into Powertools Subagents and official MCP."
+  },
+  "capabilities": {
+    "streaming": true,
+    "resume": true,
+    "images": false,
+    "efforts": ["low", "medium", "high", "xhigh"],
+    "permissions": ["read-only", "workspace-write", "workspace-exec"]
+  }
+}
