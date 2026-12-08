@@ -1,20 +1,41 @@
 // Agy Powertools Subagent Adapter v1 for upstream Pi CLI (`pi --mode rpc`).
-// Aligned with https://docs.pi.dev/latest/rpc:
+// Aligned with https://docs.pi.dev/latest/rpc & Agy Powertools Companion Adapter v1:
 // - Strict LF/CRLF JSONL framing (preserves U+2028/U+2029 inside JSON strings)
+// - Enforces 4 permission tiers (read-only / workspace-write / workspace-exec / full-access)
+// - Persists & validates real multi-turn `.jsonl` session paths inside plugin_data via `get_state`
 // - Handles `response` (`success: false` error & `data.disposition === "handled"` fast exit)
-// - Waits for `agent_settled` (not `agent_end`) so retries, overflow compaction, and follow-ups complete cleanly
-// - Orderly stdin EOF shutdown before SIGTERM escalation, and fail-fast on blocking `extension_ui_request`.
+// - Waits for `agent_settled` (with legacy `agent_end` fallback) across compaction & retries
+// - Sends `clear_queue` before `abort` on cancellation, closes stdin cleanly, and fails fast on blocking `extension_ui_request`.
 
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  writeFileSync
+} from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
-const PERMISSION_TOOLS = Object.freeze({
-  'read-only': 'read,grep,find,ls',
-  'workspace-write': 'read,grep,find,ls,edit,write',
-  'workspace-exec': 'read,grep,find,ls,edit,write,bash'
+const PERMISSION_PROFILES = Object.freeze({
+  'read-only': Object.freeze({ tools: 'read,grep,find,ls', disableExtensions: true }),
+  'workspace-write': Object.freeze({ tools: 'read,grep,find,ls,edit,write', disableExtensions: true }),
+  'workspace-exec': Object.freeze({ tools: 'read,grep,find,ls,edit,write,bash', disableExtensions: true }),
+  'full-access': Object.freeze({ tools: 'read,grep,find,ls,edit,write,bash', disableExtensions: false })
+});
+
+const EFFORT_TO_THINKING = Object.freeze({
+  none: 'off',
+  minimal: 'minimal',
+  low: 'low',
+  medium: 'medium',
+  high: 'high',
+  xhigh: 'xhigh'
 });
 
 const BLOCKING_UI_METHODS = new Set(['select', 'confirm', 'input', 'editor']);
@@ -52,11 +73,101 @@ function sessionsDir() {
   return dir;
 }
 
-function runQuickProcess(bin, args, timeoutMs = 2500) {
-  return new Promise(resolve => {
+function isPathInsideDir(dirPath, candidatePath) {
+  try {
+    const realDir = realpathSync(dirPath);
+    const parentReal = existsSync(candidatePath) ? realpathSync(dirname(candidatePath)) : realpathSync(dirname(resolve(candidatePath)));
+    const targetComparable = existsSync(candidatePath)
+      ? realpathSync(candidatePath)
+      : join(parentReal, relative(dirname(resolve(candidatePath)), resolve(candidatePath)));
+    const a = process.platform === 'win32' ? realDir.toLowerCase() : realDir;
+    const b = process.platform === 'win32' ? targetComparable.toLowerCase() : targetComparable;
+    if (a === b) return false;
+    const rel = relative(a, b);
+    return Boolean(rel) && !rel.startsWith('..') && !isAbsolute(rel);
+  } catch {
+    return false;
+  }
+}
+
+function isContainedRegularFile(dirPath, candidatePath) {
+  if (typeof candidatePath !== 'string' || !candidatePath.trim()) return false;
+  try {
+    const st = lstatSync(candidatePath);
+    if (st.isSymbolicLink() || !st.isFile()) return false;
+    return isPathInsideDir(dirPath, candidatePath);
+  } catch {
+    return false;
+  }
+}
+
+function sessionMetaPath(sDir, sid) {
+  return join(sDir, `${sid}.meta.json`);
+}
+
+function writeSessionMeta(sDir, sid, sessionFile, piSessionId = '') {
+  if (!sDir || !sid || !sessionFile) return;
+  if (!isPathInsideDir(sDir, sessionFile)) return;
+  const metaFile = sessionMetaPath(sDir, sid);
+  const tmpFile = `${metaFile}.${process.pid}.tmp`;
+  try {
+    writeFileSync(tmpFile, JSON.stringify({
+      sessionId: sid,
+      sessionFile,
+      ...(piSessionId ? { piSessionId } : {}),
+      updatedAt: Date.now()
+    }), { encoding: 'utf8', mode: 0o600 });
+    renameSync(tmpFile, metaFile);
+  } catch {}
+}
+
+function resolveExistingSessionFile(sDir, sid) {
+  const metaFile = sessionMetaPath(sDir, sid);
+  if (isContainedRegularFile(sDir, metaFile)) {
+    try {
+      const parsed = JSON.parse(readFileSync(metaFile, 'utf8'));
+      if (typeof parsed?.sessionFile === 'string' && isContainedRegularFile(sDir, parsed.sessionFile)) {
+        return parsed.sessionFile;
+      }
+    } catch {}
+  }
+  const directFile = join(sDir, `${sid}.jsonl`);
+  if (isContainedRegularFile(sDir, directFile)) {
+    return directFile;
+  }
+  try {
+    for (const entry of readdirSync(sDir)) {
+      if (!entry.endsWith('.jsonl')) continue;
+      if (entry === `${sid}.jsonl` || entry.endsWith(`_${sid}.jsonl`)) {
+        const candidate = join(sDir, entry);
+        if (isContainedRegularFile(sDir, candidate)) return candidate;
+      }
+    }
+  } catch {}
+  return '';
+}
+
+function listJsonlFiles(sDir) {
+  try {
+    return readdirSync(sDir)
+      .filter(name => name.endsWith('.jsonl'))
+      .map(name => join(sDir, name))
+      .filter(full => isContainedRegularFile(sDir, full));
+  } catch {
+    return [];
+  }
+}
+
+function formatResumeCommand(sessionFile) {
+  if (!sessionFile) return '';
+  return /\s/.test(sessionFile) ? `pi --session "${sessionFile.replace(/"/g, '\\"')}"` : `pi --session ${sessionFile}`;
+}
+
+function runQuickProcess(args, timeoutMs = 2500) {
+  return new Promise(resolveRun => {
     let stdout = '';
     let settled = false;
-    const finish = val => { if (!settled) { settled = true; resolve(val); } };
+    const finish = val => { if (!settled) { settled = true; resolveRun(val); } };
     let child;
     try {
       const target = resolvePiSpawn(args);
@@ -73,8 +184,8 @@ function runQuickProcess(bin, args, timeoutMs = 2500) {
   });
 }
 
-function probeModelsViaRpc(bin, timeoutMs = 2800) {
-  return new Promise(resolve => {
+function probeModelsViaRpc(timeoutMs = 2800) {
+  return new Promise(resolveProbe => {
     let settled = false;
     let buf = '';
     let models = [];
@@ -85,10 +196,10 @@ function probeModelsViaRpc(bin, timeoutMs = 2800) {
       settled = true;
       try { child?.stdin?.end(); } catch {}
       setTimeout(() => { try { child?.kill('SIGTERM'); } catch {} }, 200).unref?.();
-      resolve({ defaultModel, models });
+      resolveProbe({ defaultModel, models });
     };
     try {
-      const target = resolvePiSpawn(['--mode', 'rpc', '--no-session']);
+      const target = resolvePiSpawn(['--mode', 'rpc', '--no-session', '--no-extensions', '--no-skills']);
       child = spawn(target.cmd, target.args, {
         shell: false,
         windowsHide: true,
@@ -116,7 +227,7 @@ function probeModelsViaRpc(bin, timeoutMs = 2800) {
           models = list
             .map(m => {
               const id = typeof m === 'string' ? m : (m?.id || m?.model || '');
-              if (!id) return null;
+              if (!id || id === 'default') return null;
               return {
                 model: String(id),
                 ...(m?.name ? { displayName: String(m.name) } : {}),
@@ -138,13 +249,13 @@ function probeModelsViaRpc(bin, timeoutMs = 2800) {
 }
 
 async function handleProbe() {
-  const ver = await runQuickProcess('', ['--version'], 2000);
+  const ver = await runQuickProcess(['--version'], 2000);
   if (!ver.ok) {
     emit({ available: false, error: ver.error || 'pi CLI not found in PATH' });
     return;
   }
   const version = (ver.stdout.match(/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/)?.[0] || ver.stdout.trim()).slice(0, 40);
-  const rpcInfo = await probeModelsViaRpc('', 2200);
+  const rpcInfo = await probeModelsViaRpc(2200);
   emit({
     available: true,
     version,
@@ -154,36 +265,62 @@ async function handleProbe() {
 }
 
 async function handleRun(req) {
-  const permission = Object.hasOwn(PERMISSION_TOOLS, req.permission) ? req.permission : 'read-only';
-  const toolsList = PERMISSION_TOOLS[permission];
+  const permissionKey = Object.hasOwn(PERMISSION_PROFILES, req.permission) ? req.permission : 'read-only';
+  const profile = PERMISSION_PROFILES[permissionKey];
   const ephemeral = Boolean(req.ephemeral);
-  const requestedSid = typeof req.sessionId === 'string' && SESSION_ID_RE.test(req.sessionId.trim())
-    ? req.sessionId.trim()
-    : '';
-  const activeSid = ephemeral ? '' : (requestedSid || `pi_${randomBytes(6).toString('hex')}`);
-  const sDir = ephemeral ? '' : sessionsDir();
-  const sessionFile = (!ephemeral && activeSid) ? join(sDir, `${activeSid}.jsonl`) : '';
 
-  const args = ['--mode', 'rpc', '--tools', toolsList];
+  const rawRequestedSid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
+  if (!ephemeral && rawRequestedSid && !SESSION_ID_RE.test(rawRequestedSid)) {
+    emit({ type: 'error', code: 'invalid-session-id', message: 'Invalid sessionId format' });
+    process.exitCode = 1;
+    return;
+  }
+
+  const sDir = ephemeral ? '' : sessionsDir();
+  let resolvedSessionFile = '';
+  if (!ephemeral && rawRequestedSid) {
+    resolvedSessionFile = resolveExistingSessionFile(sDir, rawRequestedSid);
+    if (!resolvedSessionFile) {
+      emit({
+        type: 'error',
+        code: 'session-not-found',
+        message: `Pi session not found in plugin_data: ${rawRequestedSid}`
+      });
+      process.exitCode = 1;
+      return;
+    }
+  }
+
+  const activeSid = ephemeral ? '' : (rawRequestedSid || `pi_${randomBytes(6).toString('hex')}`);
+  const preExistingJsonl = (!ephemeral && !resolvedSessionFile) ? new Set(listJsonlFiles(sDir)) : null;
+
+  const args = ['--mode', 'rpc', '--tools', profile.tools];
+  if (profile.disableExtensions) {
+    args.push('--no-extensions');
+  }
   if (ephemeral) {
     args.push('--no-session');
   } else {
     args.push('--session-dir', sDir);
-    if (sessionFile && existsSync(sessionFile)) {
-      args.push('--session', sessionFile);
+    if (resolvedSessionFile) {
+      args.push('--session', resolvedSessionFile);
     }
   }
   if (req.model && req.model !== 'default') {
     args.push('--model', String(req.model));
   }
-  if (req.reasoningEffort) {
-    args.push('--thinking', String(req.reasoningEffort));
+  const mappedThinking = req.reasoningEffort
+    ? (EFFORT_TO_THINKING[String(req.reasoningEffort).trim()] || String(req.reasoningEffort).trim())
+    : '';
+  if (mappedThinking) {
+    args.push('--thinking', mappedThinking);
   }
 
+  let activeModel = req.model || 'default';
   emit({
     type: 'init',
     ...(activeSid ? { sessionId: activeSid } : {}),
-    model: req.model || 'default'
+    model: activeModel
   });
 
   const target = resolvePiSpawn(args);
@@ -224,6 +361,7 @@ async function handleRun(req) {
     if (aborting) return;
     aborting = true;
     clearLegacySettleTimer();
+    send({ id: 'clear_1', type: 'clear_queue' });
     send({ id: 'abort_1', type: 'abort' });
     setTimeout(() => { shutdownChild(); }, 250).unref?.();
   };
@@ -235,6 +373,7 @@ async function handleRun(req) {
   let finalText = '';
   let blockedPromptError = '';
   let promptRejectedError = '';
+  let piReportedSessionId = '';
   let usage = { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, totalTokens: 0 };
 
   child.stdout.setEncoding('utf8').on('data', chunk => {
@@ -247,12 +386,41 @@ async function handleRun(req) {
       try { ev = JSON.parse(raw); } catch { continue; }
       const evType = String(ev.type || '');
 
-      // Any new run/retry/compaction activity after a low-level `agent_end` cancels legacy fallback close
       if (evType !== 'agent_end' && evType !== 'agent_settled') {
         clearLegacySettleTimer();
       }
 
       if (evType === 'response') {
+        if (ev.id === 'state_init' && ev.success !== false && ev.data && typeof ev.data === 'object') {
+          if (typeof ev.data.sessionId === 'string' && SESSION_ID_RE.test(ev.data.sessionId.trim())) {
+            piReportedSessionId = ev.data.sessionId.trim();
+          }
+          if (!ephemeral && typeof ev.data.sessionFile === 'string' && ev.data.sessionFile.trim()) {
+            const candidate = ev.data.sessionFile.trim();
+            if (isPathInsideDir(sDir, candidate)) {
+              resolvedSessionFile = candidate;
+              writeSessionMeta(sDir, activeSid, resolvedSessionFile, piReportedSessionId);
+            }
+          }
+          const stateModel = typeof ev.data.model === 'string'
+            ? ev.data.model
+            : (typeof ev.data.model?.id === 'string' ? ev.data.model.id : '');
+          const stateCw = Number(ev.data.model?.contextWindow ?? ev.data.contextWindow);
+          if (stateModel && stateModel !== 'default') {
+            activeModel = stateModel;
+          }
+          if ((stateModel && stateModel !== 'default') || (Number.isFinite(stateCw) && stateCw >= 1024)) {
+            emit({
+              type: 'phase',
+              phase: 'thinking',
+              ...(activeSid ? { sessionId: activeSid } : {}),
+              model: activeModel,
+              ...(Number.isFinite(stateCw) && stateCw >= 1024 ? { contextWindow: Math.floor(stateCw) } : {})
+            });
+          }
+          continue;
+        }
+
         if (ev.id === 'prompt_1' || ev.command === 'prompt' || ev.command === 'parse') {
           if (ev.success === false) {
             promptRejectedError = String(ev.error || 'Pi rejected prompt command');
@@ -260,7 +428,6 @@ async function handleRun(req) {
             shutdownChild();
             continue;
           }
-          // Official Pi RPC contract: if disposition === 'handled', no run started so agent_settled won't fire
           if (ev.data?.disposition === 'handled') {
             if (typeof ev.data?.message === 'string' && ev.data.message && !finalText) {
               finalText = ev.data.message;
@@ -283,6 +450,7 @@ async function handleRun(req) {
           const title = String(ev.title || ev.message || method).slice(0, 180);
           blockedPromptError = `Pi 扩展请求交互确认（无头模式已快速中止）：${title}`;
           emit({ type: 'error', code: 'needs-input', message: blockedPromptError });
+          send({ id: 'clear_ui', type: 'clear_queue' });
           send({ id: 'abort_ui', type: 'abort' });
           shutdownChild();
         }
@@ -347,8 +515,6 @@ async function handleRun(req) {
         if (evType === 'agent_settled') {
           shutdownChild();
         } else if (evType === 'agent_end') {
-          // Wait for `agent_settled` so automatic retries / overflow compaction aren't killed prematurely,
-          // while providing a graceful fallback for older Pi versions that only emit `agent_end`.
           clearLegacySettleTimer();
           legacySettleTimer = setTimeout(() => {
             legacySettleTimer = null;
@@ -364,39 +530,60 @@ async function handleRun(req) {
     if (errText.length < 4096) errText += chunk;
   });
 
+  if (!ephemeral) {
+    send({ id: 'state_init', type: 'get_state' });
+  }
   const combinedPrompt = req.systemPrompt
     ? `${req.systemPrompt}\n\n${req.prompt}`
     : String(req.prompt || '');
   send({ id: 'prompt_1', type: 'prompt', message: combinedPrompt });
 
-  await new Promise(resolve => {
+  await new Promise(resolveRun => {
     child.once('error', err => {
       clearLegacySettleTimer();
       emit({ type: 'error', message: err?.message || String(err) });
       process.exitCode = 1;
-      resolve();
+      resolveRun();
     });
     child.once('close', code => {
       clearLegacySettleTimer();
+      process.removeListener('SIGTERM', onSigTerm);
+      process.removeListener('SIGINT', onSigTerm);
+
       if (blockedPromptError || promptRejectedError || aborting) {
         process.exitCode = 1;
-        resolve();
+        resolveRun();
         return;
       }
       if (code !== 0 && !finalText.trim()) {
         emit({ type: 'error', message: errText.trim() || `pi exited with code ${code}` });
         process.exitCode = 1;
-        resolve();
+        resolveRun();
         return;
       }
+
+      if (!ephemeral && !resolvedSessionFile && preExistingJsonl) {
+        const created = listJsonlFiles(sDir).find(f => !preExistingJsonl.has(f));
+        if (created) {
+          resolvedSessionFile = created;
+        }
+      }
+      if (!ephemeral && activeSid && resolvedSessionFile && isContainedRegularFile(sDir, resolvedSessionFile)) {
+        writeSessionMeta(sDir, activeSid, resolvedSessionFile, piReportedSessionId);
+      }
+
+      const resumeCmd = (!ephemeral && resolvedSessionFile && isContainedRegularFile(sDir, resolvedSessionFile))
+        ? formatResumeCommand(resolvedSessionFile)
+        : '';
+
       emit({
         type: 'done',
         text: finalText.trim(),
         ...(activeSid ? { sessionId: activeSid } : {}),
-        model: req.model || 'default',
-        ...(!ephemeral && sessionFile ? { resumeCommand: `pi --session ${sessionFile}` } : {})
+        model: activeModel,
+        ...(resumeCmd ? { resumeCommand: resumeCmd } : {})
       });
-      resolve();
+      resolveRun();
     });
   });
 }
