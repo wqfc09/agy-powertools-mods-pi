@@ -463,7 +463,7 @@ async function handleRun(req) {
         if (!text) continue;
         if (deltaType === 'thinking_delta' || deltaType === 'thinking') {
           emit({ type: 'thinking', text });
-        } else {
+        } else if (!deltaType || deltaType === 'text_delta' || deltaType === 'text') {
           finalText += text;
           emit({ type: 'delta', text });
         }

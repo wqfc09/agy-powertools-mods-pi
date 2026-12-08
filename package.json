@@ -1,6 +1,6 @@
 {
   "name": "agy-powertools-mods-pi",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Agy Powertools Subagent Adapter v1 for upstream Pi Coding Agent CLI (pi --mode rpc).",
   "type": "module",
   "license": "MIT",

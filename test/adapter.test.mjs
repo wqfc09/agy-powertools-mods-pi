@@ -111,6 +111,7 @@ process.stdin.setEncoding('utf8').on('data', chunk => {
         return;
       }
       console.log(JSON.stringify({ type: 'tool_execution_start', toolCallId: 't1', toolName: 'read', args: { path: 'README.md' } }));
+      console.log(JSON.stringify({ type: 'message_update', assistantMessageEvent: { type: 'toolcall_delta', delta: '{"path":"README.md","limit":80}' } }));
       console.log(JSON.stringify({ type: 'tool_execution_update', toolCallId: 't1', toolName: 'read' }));
       console.log(JSON.stringify({ type: 'tool_execution_end', toolCallId: 't1', toolName: 'read', isError: false, result: 'ok' }));
       console.log(JSON.stringify({ type: 'agent_end', usage: { input: 50, output: 5, cacheRead: 0, totalTokens: 55 } }));
