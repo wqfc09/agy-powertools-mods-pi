@@ -49,13 +49,12 @@ Agy Powertools 社区伴生子智能体适配器（Subagent Adapter v1），通�
      Remove-Item -Recurse -Force "$HOME\.gemini\config\plugins\agy-powertools-mods-pi", "$HOME\.gemini\antigravity\plugin_data\agy-powertools-mods-pi"
      ```
 
-## 贡献与适配更多 CLI Agent
+## 维护状态与社区收编
 
-欢迎各位开发者与用户提交 Pull Request（PR）或合并新的适配器实现，一起扩展本伴生插件生态，将更多本机 CLI Agent 接入 Agy Powertools：
+本项目是基于 Powertools Subagent Adapter Protocol v1 编写的轻量伴生适配器（MIT 协议），个人精力有限，不承诺长期积极维护：
 
-- **遵循统一协议**：适配器基于 Powertools Subagent Adapter Protocol v1 构建，可与现有 Powertools 子智能体面板及官方 MCP 无缝协同。
-- **欢迎贡献方向**：包括为其他命令行编码 Agent 编写适配器、完善现有 `pi` 适配器的能力探测与兼容性，以及补充跨平台测试与文档。
-- **安全与测试要求**：提交 PR 前请确保严格遵循四档权限隔离边界、无头防挂起策略与本地路径隔离规范，并通过 `npm test` 全部校验。
+- **欢迎直接收编与整合**：非常欢迎 Agy Powertools 上游或有精力长期维护的社区开发者直接收编、迁移、Fork 接手，或将其合并进统一的多 CLI Agent 适配器仓库中。
+- **也欢迎提交 PR**：如需修复 `pi` 兼容性或顺手适配其他命令行 Agent，仍欢迎直接提 PR（保持四档权限隔离、无头防挂起与本地路径隔离，并通过 `npm test` 即可）。
 
 ## 本地测试
 

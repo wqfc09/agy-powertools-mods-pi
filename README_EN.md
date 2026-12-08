@@ -49,13 +49,12 @@ Every run strictly enforces the clamped `permission` ceiling passed by Powertool
      Remove-Item -Recurse -Force "$HOME\.gemini\config\plugins\agy-powertools-mods-pi", "$HOME\.gemini\antigravity\plugin_data\agy-powertools-mods-pi"
      ```
 
-## Contributing & Adapting More CLI Agents
+## Maintenance Status & Community Adoption
 
-Contributions are welcome. Developers and users are invited to open Pull Requests (PRs) or merge new adapter implementations so this companion plugin ecosystem can adapt more local CLI agents into Agy Powertools:
+This repository is a lightweight companion adapter built on Powertools Subagent Adapter Protocol v1 (MIT License). Due to limited personal bandwidth, active long-term maintenance is not guaranteed:
 
-- **Shared Protocol**: Adapters are built on Powertools Subagent Adapter Protocol v1, allowing seamless integration with the Powertools Subagents panel and official MCP server.
-- **What to Contribute**: New adapters for additional CLI coding agents, capability discovery or compatibility improvements for the `pi` adapter, and cross-platform tests or documentation.
-- **Quality & Safety Baseline**: Before submitting a PR, please ensure the implementation upholds the four-tier permission boundaries, headless safety, and local path isolation guarantees, and passes `npm test`.
+- **Open to Adoption & Consolidation**: Upstream Agy Powertools maintainers or community maintainers with capacity for ongoing maintenance are warmly welcome to adopt, absorb, fork, or merge this adapter into a unified multi-CLI-agent adapter repository.
+- **PRs Still Welcome**: If you want to fix `pi` compatibility issues or adapt additional CLI agents, Pull Requests are still welcome as long as they preserve the four-tier permission boundaries, headless safety, local path isolation, and pass `npm test`.
 
 ## Testing
 
